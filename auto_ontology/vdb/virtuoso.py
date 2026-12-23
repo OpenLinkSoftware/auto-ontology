@@ -58,10 +58,18 @@ _INDEX_TICK = 1000
 #: An idle connection older than this is checked before it is used again.
 _IDLE_CHECK_S = 30.0
 
-#: Rows asked of the index per hit wanted, and at least: a filter applies to
-#: what the index returns, so it needs some to choose from.
+#: Rows asked of the index per hit wanted, and at least. A filter applies to
+#: what the index returns, so it needs some to choose from; and without one,
+#: ``top 10`` over real text found as few as 1 of the 10 nearest rows, where
+#: ``top 200`` found all of them.
 _CANDIDATES_PER_HIT = 20
 _MIN_CANDIDATES = 200
+#: What a second, wider search asks for when the first leaves too few.
+_MAX_CANDIDATES = 10_000
+#: The most rows a search measures one by one. A scan of millions has made a
+#: whole server stop answering, and it outlives the client that asked for it.
+_MAX_SCAN_ROWS = 20_000
+_SEARCH_TIMEOUT_S = 30
 
 _CONVERSATION_FIELD = "conversation_id"
 
@@ -294,8 +302,10 @@ class VirtuosoVDB:
     # ------------------------------------------------------------------
 
     @contextlib.contextmanager
-    def _cursor(self) -> Iterator[Any]:
+    def _cursor(self, timeout: int = 0) -> Iterator[Any]:
+        """A cursor in a transaction; *timeout* is seconds per statement."""
         with _pool.connection(self.connection_string) as conn:
+            conn.timeout = timeout
             if self._owner is None:
                 self._owner = conn.cursor().execute("select user").fetchone()[0]
             cur = conn.cursor()
@@ -589,7 +599,7 @@ class VirtuosoVDB:
     def _pending(self, cur: Any) -> int:
         cur.execute(
             "select count(*) from DB.DBA.VEC_SQL_QUEUE "
-            "where VQ_INDEX = ? and VQ_STATE = 'pending'",
+            "where VQ_INDEX = ? and VQ_STATE = 'pending' and VQ_OP <> 'delete'",
             self._index_name,
         )
         return int(cur.fetchone()[0])
@@ -610,10 +620,9 @@ class VirtuosoVDB:
         where = kwargs.get("where") or {}
         condition, params = self._where(where)
         try:
-            with self._cursor() as cur:
+            with self._cursor(_SEARCH_TIMEOUT_S) as cur:
                 return [
-                    self._from_index(cur, query, where, top_k)
-                    or self._scan(cur, query, condition, params, top_k)
+                    self._search(cur, query, where, condition, params, top_k)
                     for query in queries
                 ]
         except Exception as e:
@@ -637,7 +646,7 @@ class VirtuosoVDB:
             return []
         hits: list[dict] = []
         try:
-            with self._cursor() as cur:
+            with self._cursor(_SEARCH_TIMEOUT_S) as cur:
                 if not self._exists(cur):
                     return []
                 for batch in _batches(sorted(within), _IN_BATCH):
@@ -648,81 +657,119 @@ class VirtuosoVDB:
                         f'("database_name" = ? AND {_in_hashes(column, keys)})'
                         for keys in by_database.values()
                     )
-                    hits += self._scan(
-                        cur,
-                        query,
-                        f'"label" = ? AND ({scopes})',
-                        [label, *by_database],
-                        top_k,
-                    )
+                    condition = f'"label" = ? AND ({scopes})'
+                    params = [label, *by_database]
+                    if self._count(cur, condition, params) > _MAX_SCAN_ROWS:
+                        raise RuntimeError(
+                            f"more than {_MAX_SCAN_ROWS} rows to measure"
+                        )
+                    hits += self._scan(cur, query, condition, params, top_k)
         except Exception as e:
             logger.error("Error in retrieval_within: %s", e)
             return []
         return sorted(hits, key=lambda hit: hit["_distance"])[:top_k]
 
-    def _from_index(
-        self, cur: Any, query: Iterable[float], where: dict[str, Any], top_k: int
+    def _search(
+        self,
+        cur: Any,
+        query: Iterable[float],
+        where: dict[str, Any],
+        condition: str,
+        params: list[Any],
+        top_k: int,
     ) -> list[dict]:
-        """The nearest rows by the HNSW index, or ``[]`` when a scan must decide.
+        """The nearest rows: by the index, or measured when that is not enough.
 
-        Virtuoso uses the index only when the query vector is a scalar subquery
-        in ORDER BY, and filters what it returns: ten rows asked for with a
-        filter can come back as two. So the filter is applied here, over more
-        candidates than wanted, and too few left means a scan. So does a row
-        still queued for the index, which it would miss without a word.
+        The index picks its rows before any other condition applies, so a filter
+        can leave too few of them. It also leaves out rows still queued for it.
+        Either way the matching rows are measured, if they are few; if not, the
+        index is asked for more, and what it finds is the answer.
         """
-        columns = (_DATABASE_METADATA_COLUMN, _LABEL_METADATA_COLUMN)
-        if not self._indexed or not set(where) <= set(columns):
-            return []
+        hits: list[dict] = []
+        by_index = self._indexed and set(where) <= {
+            _DATABASE_METADATA_COLUMN,
+            _LABEL_METADATA_COLUMN,
+        }
+        if by_index:
+            count = max(_MIN_CANDIDATES, top_k * _CANDIDATES_PER_HIT)
+            hits = self._from_index(cur, query, where, top_k, count)
+            if len(hits) == top_k and not self._pending(cur):
+                return hits
+        if self._count(cur, condition, params) <= _MAX_SCAN_ROWS:
+            return self._scan(cur, query, condition, params, top_k)
+        if not by_index:
+            raise RuntimeError(
+                f"{self.collection_name} has more than {_MAX_SCAN_ROWS} rows to "
+                "measure and no index that can answer this search"
+            )
+        if len(hits) < top_k:
+            hits = self._from_index(cur, query, where, top_k, _MAX_CANDIDATES)
+        if len(hits) < top_k:
+            # Not only a narrow filter: over tight clusters the index reaches
+            # the one nearest the query and no other, however many are asked.
+            logger.warning(
+                "VirtuosoVDB: a search of %s found %d of %d rows; more match, but "
+                "the index did not return them and they are too many to measure",
+                self.collection_name,
+                len(hits),
+                top_k,
+            )
+        return hits
+
+    def _count(self, cur: Any, condition: str, params: list[Any]) -> int:
+        cur.execute(
+            f"select count(*) from {self._name()}"
+            f"{' where ' + condition if condition else ''}",
+            *params,
+        )
+        return int(cur.fetchone()[0])
+
+    def _from_index(
+        self,
+        cur: Any,
+        query: Iterable[float],
+        where: dict[str, Any],
+        top_k: int,
+        count: int,
+    ) -> list[dict]:
+        """The nearest of the index's *count* best rows that meet *where*.
+
+        ``X_SIMILAR`` leads with the index lookup, where ``VECTOR_DISTANCE`` in
+        most positions measures the whole table. It is a similarity from 0 to 1
+        (``1 - DISTANCE / 2``), so the condition here excludes nothing.
+        """
         wanted = [
             {str(v) for v in _values(where[column])} if column in where else None
-            for column in columns
+            for column in (_DATABASE_METADATA_COLUMN, _LABEL_METADATA_COLUMN)
         ]
         vector, parts = _vector_parameter(query)
-        distance = f'VECTOR_DISTANCE("embedding", (select {vector}))'
-        count = max(_MIN_CANDIDATES, top_k * _CANDIDATES_PER_HIT)
-        if not where:
-            count = top_k
-        try:
-            cur.execute(
-                "select count(*) from DB.DBA.VEC_SQL_QUEUE where VQ_INDEX = ? "
-                "and VQ_STATE <> 'error' and VQ_OP <> 'delete'",
-                self._index_name,
+        cur.execute(
+            f'select top {count} "rid", "database_name", "label", DISTANCE '
+            f"from {self._name()} "
+            f'where X_SIMILAR("embedding", (select {vector})) > -1 '
+            "order by DISTANCE",
+            *parts,
+        )
+        nearest = sorted(
+            (float(distance), int(rid))
+            for rid, *values, distance in cur.fetchall()
+            if distance is not None
+            and all(
+                allowed is None or _read_text(value) in allowed
+                for value, allowed in zip(values, wanted)
             )
-            if cur.fetchone()[0]:
-                return []
-            cur.execute(
-                f'select top {count} "rid", "database_name", "label", {distance} '
-                f"from {self._name()} order by {distance}",
-                *parts,
-                *parts,
-            )
-            nearest = [
-                (float(dist), int(rid))
-                for rid, *values, dist in cur.fetchall()
-                if dist is not None
-                and all(
-                    allowed is None or _read_text(value) in allowed
-                    for value, allowed in zip(values, wanted)
-                )
-            ]
-            nearest = sorted(nearest)[:top_k]
-            if len(nearest) < top_k:
-                return []
-            cur.execute(
-                'select "rid", "content", "langchain_metadata", "database_name", '
-                f'"label" from {self._name()} where "rid" in '
-                f"({', '.join(str(rid) for _, rid in nearest)})"
-            )
-            rows = {int(rid): values for rid, *values in cur.fetchall()}
-        except Exception as e:  # noqa: BLE001 - the scan decides
-            logger.warning(
-                "VirtuosoVDB: indexed search of %s failed, scanning: %s",
-                self.collection_name,
-                e,
-            )
+        )[:top_k]
+        if not nearest:
             return []
-        return self._hits((*rows[rid], dist) for dist, rid in nearest if rid in rows)
+        cur.execute(
+            'select "rid", "content", "langchain_metadata", "database_name", '
+            f'"label" from {self._name()} where "rid" in '
+            f"({', '.join(str(rid) for _, rid in nearest)})"
+        )
+        rows = {int(rid): values for rid, *values in cur.fetchall()}
+        return self._hits(
+            (*rows[rid], distance) for distance, rid in nearest if rid in rows
+        )
 
     def _scan(
         self,

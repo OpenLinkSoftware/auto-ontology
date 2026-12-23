@@ -54,9 +54,10 @@ def store() -> Iterator[VirtuosoVDB]:
     try:
         yield made
     finally:
-        made._index_pending()  # or its queued rows outlive the index
         with made._cursor() as cur:
             drops = [
+                # Or the rows queued for the index outlive it.
+                "DB.DBA.VEC_SQL_WORKER_TICK(1000)",
                 f"drop index {virtuoso._ident(made._index_name)} {made._name()}",
                 f"drop table {made._name()}",
                 f"drop table {made._name('__stage')}",

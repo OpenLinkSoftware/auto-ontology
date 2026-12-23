@@ -83,51 +83,76 @@ def test_where_uses_columns_and_falls_back_to_the_metadata() -> None:
     assert VirtuosoVDB._where({}) == ("", [])
 
 
-class _IndexCursor:
-    """Answers the three statements of an indexed search."""
+class _SearchCursor:
+    """A collection of ``(rid, database, label, distance)`` rows."""
 
-    def __init__(self, candidates: list[tuple], queued: int = 0) -> None:
-        self.candidates, self.queued, self.sql = candidates, queued, []
+    def __init__(self, rows: list[tuple], queued: int = 0, count: int = 0) -> None:
+        self.rows, self.queued, self.count, self.sql = rows, queued, count, []
 
     def execute(self, sql: str, *_: object) -> None:
         self.sql.append(sql)
 
     def fetchone(self) -> tuple[int]:
-        return (self.queued,)
+        return (self.queued if "VEC_SQL_QUEUE" in self.sql[-1] else self.count,)
 
     def fetchall(self) -> list[tuple]:
+        if "X_SIMILAR" in self.sql[-1]:
+            return self.rows
         if "VECTOR_DISTANCE" in self.sql[-1]:
-            return self.candidates
-        return [(r, b"t%d" % r, b"{}", d, lab) for r, d, lab, _ in self.candidates]
+            return [(b"scanned", b"{}", "a", "L", "0.0")]
+        return [(r, b"t%d" % r, b"{}", d, lab) for r, d, lab, _ in self.rows]
+
+    def ran(self, text: str) -> int:
+        return sum(text in sql for sql in self.sql)
 
 
-def _indexed_store() -> VirtuosoVDB:
+def _search(cur: _SearchCursor, where: dict, top_k: int, indexed: bool = True) -> list:
     store = _store()
-    store._owner, store._indexed = "me", True
-    return store
+    store._owner, store._indexed = "me", indexed
+    condition, params = store._where(where)
+    hits = store._search(cur, [1.0, 0.0], where, condition, params, top_k)
+    return [hit["text"] for hit in hits]
 
 
-def test_an_indexed_search_filters_its_candidates_itself() -> None:
-    # The driver ends a short value in NUL, and gives distances as text.
-    rows = [(1, "a\x00", "L", "0.3"), (2, "b", "L", "0.1"), (3, "a", "L", "0.2")]
-    cur = _IndexCursor(rows)
-    hits = _indexed_store()._from_index(cur, [1.0, 0.0], {"database_name": "a"}, 2)
-    assert [hit["text"] for hit in hits] == ["t3", "t1"]
-    assert hits[1]["metadata"]["database_name"] == "a"
-    assert "select top 200 " in cur.sql[1]
+# The driver ends a short value in NUL, and gives distances as text.
+_ROWS = [(1, "a\x00", "L", "0.3"), (2, "b", "L", "0.1"), (3, "a", "L", "0.2")]
 
 
-def test_a_scan_decides_when_the_index_cannot() -> None:
-    store, row = _indexed_store(), (1, "a", "L", "0.1")
-    search = {"cur": _IndexCursor([row]), "query": [1.0, 0.0], "where": {}, "top_k": 1}
-    assert len(store._from_index(**search)) == 1
-    too_few = {**search, "top_k": 2}
-    queued = {**search, "cur": _IndexCursor([row], queued=1)}
-    metadata = {**search, "where": {"schema_name": "s"}}
-    for other in (too_few, queued, metadata):
-        assert store._from_index(**other) == []
-    store._indexed = False
-    assert store._from_index(**search) == []
+def test_a_search_filters_what_the_index_returns() -> None:
+    cur = _SearchCursor(_ROWS)
+    assert _search(cur, {"database_name": "a"}, 2) == ["t3", "t1"]
+    assert "select top 200 " in cur.sql[0]
+    assert not cur.ran("VECTOR_DISTANCE")
+
+
+@pytest.mark.parametrize(
+    ("where", "top_k", "queued", "indexed"),
+    [
+        ({"database_name": "a"}, 3, 0, True),  # the filter leaves too few
+        ({}, 3, 1, True),  # a row is not in the index yet
+        ({"schema_name": "s"}, 1, 0, True),  # not a column
+        ({}, 3, 0, False),
+    ],
+)
+def test_few_rows_are_measured_when_the_index_is_not_enough(
+    where: dict, top_k: int, queued: int, indexed: bool
+) -> None:
+    cur = _SearchCursor(_ROWS, queued, count=virtuoso._MAX_SCAN_ROWS)
+    assert _search(cur, where, top_k, indexed) == ["scanned"]
+
+
+def test_many_rows_are_never_measured(caplog: pytest.LogCaptureFixture) -> None:
+    many = virtuoso._MAX_SCAN_ROWS + 1
+    cur = _SearchCursor(_ROWS, count=many)
+    assert _search(cur, {"database_name": "a"}, 3) == ["t3", "t1"]
+    assert cur.ran(f"select top {virtuoso._MAX_CANDIDATES} ")
+    assert "found 2 of 3 rows" in caplog.text
+    for where, indexed in (({"schema_name": "s"}, True), ({}, False)):
+        refused = _SearchCursor(_ROWS, count=many)
+        with pytest.raises(RuntimeError, match="rows to measure"):
+            _search(refused, where, 1, indexed)
+        cur.sql += refused.sql
+    assert not cur.ran("VECTOR_DISTANCE")
 
 
 @pytest.mark.parametrize("where", [{"$or": []}, {"label": {"$ne": "A"}}])
