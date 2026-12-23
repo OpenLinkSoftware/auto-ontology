@@ -5,8 +5,10 @@
 """VDB initialization — data layer, semantic layer and conversation collections."""
 
 import functools
+import os
 
 from auto_ontology.infra.postgres import get_postgres_connection_string
+from auto_ontology.vdb.base import VectorStore
 from auto_ontology.vdb.postgres import PostgresVDB
 
 DATA_VDB_COLLECTION: str = "data_objects_layer"
@@ -56,8 +58,12 @@ VDB_SCHEMA: str = "vdb"
 def get_vdb(
     *,
     collection_name: str = DATA_VDB_COLLECTION,
-) -> PostgresVDB:
-    """Build a PostgresVDB pointed at the local pgvector-enabled Postgres.
+) -> VectorStore:
+    """Build the store ``VDB_BACKEND`` names, for one collection.
+
+    ``postgres`` (the default) is the local pgvector-enabled Postgres.
+    ``virtuoso`` keeps the vectors, and only the vectors, in Virtuoso: see
+    :mod:`auto_ontology.vdb.virtuoso`.
 
     The store is not bound to a database: a write takes its ``database_name``
     from each row's metadata and a search from its ``where`` filter. Replacing a
@@ -65,6 +71,20 @@ def get_vdb(
     :func:`auto_ontology.utils.catalog_embed_sync.sync_catalog_embeddings`) or
     through the ``delete_by_*`` methods.
     """
+    backend = os.environ.get("VDB_BACKEND", "").strip().lower() or "postgres"
+    if backend == "virtuoso":
+        from auto_ontology.vdb.virtuoso import VirtuosoVDB, connection_string_from_env
+
+        return VirtuosoVDB(
+            connection_string=connection_string_from_env(),
+            collection_name=collection_name,
+            catalog=os.environ.get("VIRTUOSO_VDB_CATALOG", "").strip()
+            or "AUTO_ONTOLOGY",
+        )
+    if backend != "postgres":
+        raise ValueError(
+            f"VDB_BACKEND must be 'postgres' or 'virtuoso', not {backend!r}"
+        )
     connection_string = get_postgres_connection_string()
     kwargs: dict = {
         "connection_string": connection_string,
@@ -75,7 +95,7 @@ def get_vdb(
 
 
 @functools.cache
-def shared_vdb(collection_name: str) -> PostgresVDB:
+def shared_vdb(collection_name: str) -> VectorStore:
     """One store per collection for searching, shared by the whole process.
 
     Each store holds its own connection pool, so a store built per query is a
@@ -85,34 +105,34 @@ def shared_vdb(collection_name: str) -> PostgresVDB:
     return get_vdb(collection_name=collection_name)
 
 
-def get_data_vdb() -> PostgresVDB:
+def get_data_vdb() -> VectorStore:
     """Backward-compatible alias for :func:`get_vdb` (tabular / data layer)."""
     return get_vdb()
 
 
-def get_semantic_vdb() -> PostgresVDB:
-    """Build a PostgresVDB for the semantic layer."""
+def get_semantic_vdb() -> VectorStore:
+    """Build the store for the semantic layer."""
     return get_vdb(
         collection_name=SEMANTIC_VDB_COLLECTION,
     )
 
 
-def get_conversation_vdb() -> PostgresVDB:
-    """Build a PostgresVDB for chat transcripts."""
+def get_conversation_vdb() -> VectorStore:
+    """Build the store for chat transcripts."""
     return get_vdb(
         collection_name=CONVERSATION_VDB_COLLECTION,
     )
 
 
-def get_conversation_semantic_vdb() -> PostgresVDB:
-    """Build a PostgresVDB for a transcript's graph nodes."""
+def get_conversation_semantic_vdb() -> VectorStore:
+    """Build the store for a transcript's graph nodes."""
     return get_vdb(
         collection_name=CONVERSATION_SEMANTIC_VDB_COLLECTION,
     )
 
 
-def get_one_hop_path_vdb() -> PostgresVDB:
-    """Build a PostgresVDB for a transcript's edges, embedded as paths."""
+def get_one_hop_path_vdb() -> VectorStore:
+    """Build the store for a transcript's edges, embedded as paths."""
     return get_vdb(
         collection_name=ONE_HOP_PATH_VDB_COLLECTION,
     )
